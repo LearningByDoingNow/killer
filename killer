@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence, Tuple
+
+
+DEFAULT_VOLUME_CANDIDATES = (
+    "/Volumes/WDBlueSN5000",
+    "/Volumes/WDBuleSN5000",
+)
+ENV_PATH_KEY = "KILLER_VOLUME"
+LSOF = "/usr/sbin/lsof"
+DISKUTIL = "/usr/sbin/diskutil"
+
+
+@dataclass
+class ProcessUse:
+    pid: int
+    command: str = ""
+    user: str = ""
+    paths: List[str] = field(default_factory=list)
+
+
+class TargetPathMissing(RuntimeError):
+    pass
+
+
+def normalize_path(path: str) -> str:
+    return os.path.realpath(os.path.abspath(os.path.expanduser(path)))
+
+
+def display_path(path: str) -> str:
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def choose_target_path(requested: Optional[str]) -> Tuple[str, str]:
+    if requested:
+        return display_path(requested), "argument"
+
+    env_path = os.environ.get(ENV_PATH_KEY)
+    if env_path:
+        return display_path(env_path), f"${ENV_PATH_KEY}"
+
+    for candidate in DEFAULT_VOLUME_CANDIDATES:
+        if os.path.exists(candidate):
+            return candidate, "default"
+
+    return DEFAULT_VOLUME_CANDIDATES[0], "default"
+
+
+def is_under_path(candidate: str, root: str) -> bool:
+    if not candidate or not os.path.isabs(candidate):
+        return False
+
+    try:
+        return os.path.commonpath((normalize_path(candidate), normalize_path(root))) == normalize_path(root)
+    except (OSError, ValueError):
+        return False
+
+
+def run_lsof() -> Tuple[int, str, str]:
+    command = [LSOF, "-nP", "-F", "pcun0"]
+    completed = subprocess.run(
+        command,
+        check=False,
+        cwd="/",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return completed.returncode, completed.stdout, completed.stderr
+
+
+def parse_lsof(stdout: str, target_path: str) -> List[ProcessUse]:
+    processes: Dict[int, ProcessUse] = {}
+    current_pid: Optional[int] = None
+
+    for record in stdout.replace("\n", "\0").split("\0"):
+        if not record:
+            continue
+
+        field_type = record[0]
+        value = record[1:]
+
+        if field_type == "p":
+            try:
+                current_pid = int(value)
+            except ValueError:
+                current_pid = None
+                continue
+            processes.setdefault(current_pid, ProcessUse(pid=current_pid))
+        elif current_pid is None:
+            continue
+        elif field_type == "c":
+            processes[current_pid].command = value
+        elif field_type == "u":
+            processes[current_pid].user = value
+        elif field_type == "n" and is_under_path(value, target_path):
+            paths = processes[current_pid].paths
+            if value not in paths:
+                paths.append(value)
+
+    return sorted(
+        (process for process in processes.values() if process.paths and process.pid != os.getpid()),
+        key=lambda process: (process.command.lower(), process.pid),
+    )
+
+
+def find_processes(target_path: str) -> Tuple[List[ProcessUse], str]:
+    if not os.path.exists(target_path):
+        raise TargetPathMissing(f"Target path is not mounted or does not exist: {target_path}")
+
+    returncode, stdout, stderr = run_lsof()
+    if returncode not in (0, 1):
+        raise RuntimeError(stderr.strip() or f"lsof exited with status {returncode}")
+
+    warning = stderr.strip()
+    return parse_lsof(stdout, target_path), warning
+
+
+def format_processes(processes: Sequence[ProcessUse], target_path: str) -> str:
+    if not processes:
+        return f"No process is using {target_path}."
+
+    pid_width = max(3, max(len(str(process.pid)) for process in processes))
+    cmd_width = min(28, max(7, max(len(process.command) for process in processes)))
+    lines = [
+        f"Processes using {target_path}:",
+        f"{'PID'.ljust(pid_width)}  {'COMMAND'.ljust(cmd_width)}  USER  PATHS",
+    ]
+
+    for process in processes:
+        shown_paths = process.paths[:3]
+        extra = len(process.paths) - len(shown_paths)
+        path_text = "; ".join(shown_paths)
+        if extra > 0:
+            path_text += f"; ... +{extra} more"
+        command = (process.command[: cmd_width - 1] + "…") if len(process.command) > cmd_width else process.command
+        lines.append(
+            f"{str(process.pid).ljust(pid_width)}  {command.ljust(cmd_width)}  "
+            f"{process.user or '-'}  {path_text}"
+        )
+
+    return "\n".join(lines)
+
+
+def serialize_processes(processes: Sequence[ProcessUse], target_path: str) -> str:
+    payload = {
+        "path": target_path,
+        "processes": [
+            {
+                "pid": process.pid,
+                "command": process.command,
+                "user": process.user,
+                "paths": process.paths,
+            }
+            for process in processes
+        ],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def ask_for_confirmation(processes: Sequence[ProcessUse]) -> bool:
+    if not sys.stdin.isatty():
+        print("Refusing to kill without an interactive confirmation. Re-run with --yes.", file=sys.stderr)
+        return False
+
+    pids = ", ".join(str(process.pid) for process in processes)
+    answer = input(f"Kill these processes with SIGTERM? [{pids}] Type 'yes' to continue: ")
+    return answer.strip().lower() == "yes"
+
+
+def signal_processes(processes: Sequence[ProcessUse], sig: signal.Signals) -> List[Tuple[int, str]]:
+    failures: List[Tuple[int, str]] = []
+    for process in processes:
+        try:
+            os.kill(process.pid, sig)
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            failures.append((process.pid, "permission denied"))
+        except OSError as exc:
+            failures.append((process.pid, str(exc)))
+    return failures
+
+
+def wait_until_released(target_path: str, timeout: float) -> List[ProcessUse]:
+    deadline = time.monotonic() + timeout
+    last_processes: List[ProcessUse] = []
+
+    while True:
+        last_processes, _ = find_processes(target_path)
+        if not last_processes or time.monotonic() >= deadline:
+            return last_processes
+        time.sleep(0.5)
+
+
+def kill_blockers(
+    target_path: str,
+    *,
+    yes: bool,
+    force: bool,
+    dry_run: bool,
+    timeout: float,
+) -> int:
+    processes, warning = find_processes(target_path)
+    if warning:
+        print(warning, file=sys.stderr)
+
+    print(format_processes(processes, target_path))
+    if not processes:
+        return 0
+
+    if dry_run:
+        print("Dry run only; no process was signaled.")
+        return 0
+
+    if not yes and not ask_for_confirmation(processes):
+        print("Cancelled.")
+        return 2
+
+    failures = signal_processes(processes, signal.SIGTERM)
+    for pid, reason in failures:
+        print(f"Failed to terminate {pid}: {reason}", file=sys.stderr)
+
+    remaining = wait_until_released(target_path, timeout)
+    if not remaining:
+        print("All detected processes released the target path.")
+        return 0 if not failures else 1
+
+    print(format_processes(remaining, target_path))
+    if not force:
+        print("Some processes are still using the target path. Re-run with --force to send SIGKILL.")
+        return 1
+
+    force_failures = signal_processes(remaining, signal.SIGKILL)
+    for pid, reason in force_failures:
+        print(f"Failed to force kill {pid}: {reason}", file=sys.stderr)
+
+    remaining_after_force = wait_until_released(target_path, timeout)
+    if remaining_after_force:
+        print(format_processes(remaining_after_force, target_path))
+        return 1
+
+    print("All detected processes were killed.")
+    return 0 if not force_failures else 1
+
+
+def eject_volume(target_path: str, *, yes: bool, force: bool, timeout: float) -> int:
+    kill_status = kill_blockers(target_path, yes=yes, force=force, dry_run=False, timeout=timeout)
+    if kill_status not in (0,):
+        return kill_status
+
+    completed = subprocess.run(
+        [DISKUTIL, "eject", target_path],
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if completed.stdout.strip():
+        print(completed.stdout.strip())
+    if completed.stderr.strip():
+        print(completed.stderr.strip(), file=sys.stderr)
+    return completed.returncode
+
+
+def add_common_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "-p",
+        "--path",
+        help=(
+            "target volume or directory. Defaults to an existing WDBlue/WDBule SN5000 volume, "
+            f"or ${ENV_PATH_KEY} when set"
+        ),
+    )
+
+
+def non_negative_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a number") from exc
+
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be greater than or equal to 0")
+
+    return parsed
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="killer",
+        description="Find and stop processes using an external volume before ejecting it.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    status_parser = subparsers.add_parser("status", help="show processes using the target path")
+    add_common_arguments(status_parser)
+    status_parser.add_argument("--json", action="store_true", help="print machine-readable JSON")
+
+    kill_parser = subparsers.add_parser("kill", help="terminate processes using the target path")
+    add_common_arguments(kill_parser)
+    kill_parser.add_argument("-y", "--yes", action="store_true", help="skip interactive confirmation")
+    kill_parser.add_argument("--force", action="store_true", help="send SIGKILL to processes that ignore SIGTERM")
+    kill_parser.add_argument("--dry-run", action="store_true", help="show what would be killed without signaling")
+    kill_parser.add_argument(
+        "--timeout",
+        type=non_negative_float,
+        default=5.0,
+        help="seconds to wait after each signal phase",
+    )
+
+    eject_parser = subparsers.add_parser("eject", help="terminate blockers and eject the target volume")
+    add_common_arguments(eject_parser)
+    eject_parser.add_argument("-y", "--yes", action="store_true", help="skip interactive confirmation")
+    eject_parser.add_argument("--force", action="store_true", help="send SIGKILL to processes that ignore SIGTERM")
+    eject_parser.add_argument(
+        "--timeout",
+        type=non_negative_float,
+        default=5.0,
+        help="seconds to wait after each signal phase",
+    )
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    target_path, source = choose_target_path(args.path)
+    os.chdir("/")
+
+    if args.command == "status":
+        try:
+            processes, warning = find_processes(target_path)
+        except TargetPathMissing as exc:
+            if args.json:
+                print(serialize_processes([], target_path))
+            else:
+                print(f"Target: {target_path} ({source})")
+                print(str(exc))
+            return 0
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+        if warning and not args.json:
+            print(warning, file=sys.stderr)
+
+        if args.json:
+            print(serialize_processes(processes, target_path))
+        else:
+            print(f"Target: {target_path} ({source})")
+            print(format_processes(processes, target_path))
+        return 0
+
+    if args.command == "kill":
+        try:
+            return kill_blockers(
+                target_path,
+                yes=args.yes,
+                force=args.force,
+                dry_run=args.dry_run,
+                timeout=args.timeout,
+            )
+        except TargetPathMissing as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+    if args.command == "eject":
+        try:
+            return eject_volume(target_path, yes=args.yes, force=args.force, timeout=args.timeout)
+        except TargetPathMissing as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
